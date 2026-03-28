@@ -1,0 +1,32 @@
+Package: SafeTravels
+Title: Safe Pedestrian and Cyclist Routing Near Shelters
+Version: 0.0.0.9000
+Authors@R: person(
+  "Camille N. M.", "Bordes", email = "bordescamille@duck.com",
+  role = c("aut", "cre"), comment = c(ORCID = "0000-0002-3561-2811"))
+Description: The SafeTravels package provides tools for generating pedestrian 
+  and cyclist routes in Tel Aviv that maximize proximity to emergency shelters 
+  at every point along the journey. In the event of a rocket alert, a person 
+  following a SafeTravels route will never be far from the nearest available 
+  shelter. The package includes a fast Euclidean-distance approximation and a 
+  more precise graph-based approach using a shelter-constrained Dijkstra algorithm.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.2
+VignetteBuilder: knitr
+Depends: 
+    R (>= 2.10)
+LazyData: true
+Imports: 
+    dodgr,
+    dplyr,
+    ggplot2,
+    igraph,
+    leaflet,
+    magrittr,
+    osmdata,
+    osrm,
+    sf,
+    tidygraph,
+    tidyr

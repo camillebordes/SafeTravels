@@ -1,0 +1,424 @@
+---
+title: "SafeTravels: Routing Near Shelters"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{SafeTravels}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+> ### **⚠️ IMPORTANT: Safety & Liability Disclaimer**
+> 
+> This tool is for **informational purposes only**. It uses algorithmic approximations
+> of "safe" paths based on static shelter data.\
+> 
+> * **Real-time risks:** Does not account for active threats or road closures.\
+> * **Authority:** Always prioritize instructions from the Home Front Command.\
+> * **Liability:** The author assumes no responsibility for injuries or damages.\
+\
+
+```{r, include = FALSE}
+knitr::opts_chunk$set(
+  collapse = TRUE,
+  comment = "#>",
+  out.width = "100%",      # Makes all plots wide
+  fig.width = 7,           # Base canvas width
+  dpi = 300                # High resolution
+)
+```
+
+```{r setup, echo=FALSE, message=FALSE, warning=FALSE}
+library(SafeTravels)
+library(dplyr)
+library(tidyr)
+library(leaflet)
+library(ggplot2)
+library(osmdata)
+library(osrm)
+library(sf)
+library(igraph)
+library(tidygraph)
+```
+
+The SafeTravels package provides tools for generating pedestrian and cyclist routes in Tel Aviv that maximise proximity to emergency shelters at every point along the journey. In the event of a rocket alert, a person following a SafeTravels route will never be far from the nearest available shelter. This vignette walks through the two routing methods provided by the package: a fast Euclidean-distance approximation and a more precise graph-based approach using a shelter-constrained Dijkstra algorithm.\
+
+## Data preparation
+
+### Set parameters
+
+We begin by defining the key safety parameters. `safe_time` (in seconds) represents the maximum time a person should need to reach a shelter — here set to 150 seconds (2.5 minutes), slightly shorter than the warning time typically available during early alerts in Tel Aviv. Combined with the travel speed for the chosen `profile` ("foot" or "bicycle"), this gives `safe_dist`: the maximum tolerable distance in metres from any shelter at any point on the route.\
+
+```{r}
+safe_time <- 150 
+the_profile <- "foot"
+profiles <- c("foot" = 1.39, "bicycle" = 5)
+
+move_speed <- unname(profiles[match(the_profile, names(profiles))])
+safe_dist <- move_speed * safe_time
+```
+
+### Open Strest Map data
+
+The street network is fetched from OpenStreetMap for the Tel Aviv bounding box using `osmdata.` We query all features tagged with highway and return them in the `sc` (silicate) format, which is required by `dodgr` for graph construction later.\
+
+```{r}
+bbox <- osmdata::getbb("TEL AVIV")
+data("osm_data")
+```
+
+### Shelters from OpenStreetMap database
+
+Shelter locations are extracted directly from the OSM node data by filtering for nodes tagged with `key == "shelter"`. These are then converted to an `sf` point layer in WGS 84 (CRS 4326) for use in spatial operations throughout the workflow.\
+
+```{r}
+nodes_shelters <- osm_data$nodes$vertex_[osm_data$nodes$key == "shelter"]
+shelters_sf <- osm_data$vertex %>% 
+  dplyr::filter(vertex_ %in% nodes_shelters) %>%
+  sf::st_as_sf(coords = c("x_","y_"), crs = 4326)
+```
+
+### Build the unconstrained route
+
+Before optimising for safety, we first compute the standard shortest-path route between the origin and destination using OSRM. The two addresses are geocoded via `tidygeocoder`, converted to `sf` point objects, and passed to `osrmRoute()`. This baseline route serves as the spatial reference for constraining the area of interest and as a visual comparison in the maps below.\
+
+```{r, message=FALSE}
+df <- data.frame(address = c("קמואל תל אביב", "ג'ורג' המלך תל אביב"))
+result <- df %>% tidygeocoder::geocode(address, method = 'osm', full_results = TRUE)
+
+start <- data.frame(lon = result$long[1], lat = result$lat[1])
+end <- data.frame(lon = result$long[2], lat = result$lat[2])
+start_sf <- sf::st_as_sf(start, coords=c("lon","lat"), crs=4326)
+end_sf   <- sf::st_as_sf(end, coords=c("lon","lat"), crs=4326)
+
+route_sf <- osrm::osrmRoute(src = start_sf, dst = end_sf, osrm.profile = the_profile)
+```
+
+### Subset shelters close to the route
+
+To keep computation tractable, we restrict attention to shelters within a relevant corridor around the baseline route using `constrain_area()`. This function returns both a filtered shelter layer (`shelters_zone`) and the bounding box used to clip the street graph in Option 2. Shelter buffers of radius `safe_dist` are also computed here for later visualisation and coverage analysis.\
+
+```{r}
+area <- constrain_area(route_sf, shelters_sf, move_speed = move_speed, safe_dist = safe_dist)
+shelters_near <- area$shelters_zone
+shelter_buffers <- sf::st_buffer(sf::st_transform(shelters_near, 4326), safe_dist)
+shelter_coords <- sf::st_coordinates(sf::st_transform(shelters_near, 4326))
+```
+
+### Summary
+
+The map below shows the baseline OSRM route (blue) alongside the nearby shelters (dark green dots). This gives a visual overview of the shelter landscape along the corridor before any safety-aware routing is applied.
+
+```{r}
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=route_sf, color="blue") %>%
+  addPolygons(data=shelter_buffers,
+               fillOpacity=0.2,
+               color="green") %>%
+  addCircleMarkers(data=st_transform(shelters_near, 4326),
+                   radius=1,
+                   color="darkgreen") %>%
+  addMarkers(data=start_sf, label="Start") %>%
+  addMarkers(data=end_sf, label="End")
+```
+\
+
+## Option 1: Euclidean distance
+
+The first method offers a computationally lightweight approach to shelter-aware routing. Rather than operating on the street graph, it works directly on the geometry of the OSRM route: each segment is evaluated by its Euclidean (straight-line) distance to the nearest shelter, and segments that fall outside `safe_dist` are flagged as unsafe. The function `best_route_euclidean()` then attempts to find an alternative alignment that keeps the traveller within range of a shelter throughout.\
+This approach is fast and requires no graph construction, making it suitable for quick estimates or lower-powered environments. However, because it uses straight-line distances rather than actual walking distances, it may overestimate shelter reachability in areas with barriers such as walls, fences, or dense building blocks.\
+
+```{r}
+best_route <- best_route_euclidean(route_sf, shelters_near, safe_dist, the_profile)
+```
+
+The map below compares the original OSRM route (blue) with the shelter-optimised route. Segments are coloured green where the traveller is within `safe_dist` of a shelter, and dark red where no shelter is reachable in time.\
+
+```{r}
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=route_sf, color="blue") %>%
+  addPolylines(data=best_route$best_route, color="darkred") %>%
+  addCircleMarkers(data=st_transform(shelters_near, 4326),
+                   radius=1,
+                   color="black") %>%
+  addMarkers(data=start_sf, label="Start") %>%
+  addMarkers(data=end_sf, label="End")
+```
+\
+
+## Option 2: Constrained Djikstra
+
+The second method provides a more rigorous safety analysis by reasoning about shelter accessibility in terms of actual path lengths through the street network, rather than straight-line distances. It operates in three stages: building and clipping the OSM street graph, projecting shelters onto that graph, and running a shelter-constrained shortest-path search.\
+
+### OpenStreetMap graph
+
+The street network is converted into a weighted directed graph using `dodgr::weight_streetnet()`, with edge weights calibrated to the chosen travel profile. The graph is then clipped to the bounding box of the route corridor identified in Section 1, substantially reducing the number of edges and speeding up subsequent computations.\
+
+```{r, warning=FALSE, message=FALSE}
+graph <- dodgr::weight_streetnet(osm_data, wt_profile = the_profile)
+graph <- constrain_graph(graph, area$bbox)
+colnames(graph)[c(1:3)] <- c("from_id", "to_id", "edge_id")
+```
+
+### Project shelters onto OSM graph
+
+Because the OSM shelter nodes may not coincide exactly with graph vertices, we snap each shelter to its nearest vertex using `dodgr::match_pts_to_verts()`. This ensures that shortest-path distances from graph nodes to shelters are computed accurately along real streets rather than across gaps in the network.\
+
+```{r, message=FALSE}
+vertices <- dodgr::dodgr_vertices(graph)
+shelter_ids <- vertices$id[dodgr::match_pts_to_verts(graph, shelter_coords)]
+
+shelters_sf1 <- vertices %>%
+  dplyr::filter(as.character(id) %in% shelter_ids) %>%
+  sf::st_as_sf(coords = c("x","y"), crs = 4326)
+
+shelter_buffers <- st_buffer(st_transform(shelters_sf1, 4326), safe_dist)
+```
+
+### Find safe streets
+
+`route_coverage_paths()` is the core function of Option 2. For each edge in the street network that lies along or near the route corridor, it computes the shortest network distance to the nearest shelter and compares it against `safe_dist`. Edges are split and labelled "safe" or "unsafe" sections, and the result is returned as an `sf` linestring layer ready for mapping and routing.\
+
+```{r}
+edges_sf <- route_coverage_paths(graph, route_sf, shelters_sf1, safe_dist, move_speed, the_profile) 
+```
+
+The map below shows the full street network in the corridor coloured by shelter accessibility. Green streets are reachable within the safety threshold; dark red streets are not. This gives a granular picture of which parts of the urban fabric are safe to traverse.\
+
+```{r}
+pal <- colorFactor(
+  palette = c("green3", "darkred"), 
+  domain = edges_sf$edges_sf$status)
+ 
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=edges_sf$edges_sf, 
+               color=~pal(edges_sf$edges_sf$status)) %>%
+  addCircleMarkers(data=shelters_sf1,
+                   radius=1,
+                   color="black")
+```
+
+### Best route
+
+Finally, `best_route_paths()` uses the coverage information computed above to find the optimal route from origin to destination. It preferentially selects edges labelled "safe", falling back to unsafe edges only when no fully safe path exists between the two points. The result is the shelter-maximising route across the real street network.\
+
+```{r}
+best_route <- best_route_paths(edges_sf$edges_sf, start_sf = start_sf, end_sf = end_sf)
+```
+
+The final map overlays the shelter-optimised route on the baseline OSRM route (blue), with the same green/red safety colouring as before. Comparing the two routes reveals the trade-off between travel distance and shelter coverage that `SafeTravels` is designed to navigate.\
+
+```{r}
+pal <- colorFactor(
+  palette = c("green3", "darkred"), 
+  domain = best_route$status)
+
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=route_sf, color="blue") %>%
+  addPolylines(data=best_route, color=~pal(best_route$status)) %>%
+  addCircleMarkers(data=st_transform(shelters_near, 4326),
+                   radius=1,
+                   color="black") %>%
+  addMarkers(data=start_sf, label="Start") %>%
+  addMarkers(data=end_sf, label="End")
+```
+\
+
+### Update route with new shelters
+
+In practice, the OSM shelter database may be inaccurate — some shelters may not yet be tagged in the map, or local knowledge may identify different safe locations. The `revise_route_coverage_paths()` function allows the user to supplement the existing shelter set with custom locations and recompute edge coverage without rebuilding the entire graph from scratch.\
+
+New shelter coordinates are entered as a comma-separated string featuring latitutde and longitude coordinates, parsed into numeric columns, and converted to an `sf` point layer. `revise_route_coverage_paths()` then merges these new shelters with the projected OSM shelters from the previous step and recomputes network distances to the nearest shelter for every edge in the corridor.\
+
+```{r}
+new_shelters <- data.frame(GoogleMaps = c("32.056008672030906, 34.79108811883254", 
+                                          "32.056708830873404, 34.787826552597146",
+                                          "32.057354427135884, 34.79070188072571",
+                                          "32.05715438371065, 34.79378105674399",
+                                          "32.05904568590535, 34.794607177131674",
+                                          "32.05202576168388, 34.78873790354978")) %>%
+  dplyr::mutate(x = sapply(strsplit(GoogleMaps, ","), "[", 1),
+                y = sapply(strsplit(GoogleMaps, ","), "[", 2)) %>%
+  sf::st_as_sf(coords = c("y","x"), crs = 4326)
+
+revised_sf <- revise_route_coverage_paths(edges_sf, shelters_sf1, new_shelters, safe_dist, move_speed, profile)
+revised_route <- best_route_paths(revised_sf$edges_sf, start_sf = start_sf, end_sf = end_sf)
+```
+
+The map below updates the route coverage with the new shelters included. Original OSM shelters are shown as black dots; the newly added shelters are shown in orange. Edges that were previously flagged as unsafe may now be reclassified as safe if they fall within `safe_dist` of one of the added locations.\
+
+```{r}
+pal <- colorFactor(
+  palette = c("green3", "darkred"), 
+  domain = revised_route$status)
+ 
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=route_sf, color="blue") %>%
+  addPolylines(data=revised_route, color=~pal(revised_route$status)) %>%
+  addCircleMarkers(data=st_transform(shelters_near, 4326),
+                   radius=1,
+                   color="black") %>%
+  addCircleMarkers(data=new_shelters,
+                   radius=1,
+                   color="darkorange")
+```
+\
+
+### Turn penalties and route realism
+
+The current implementation of Option 2 builds the street graph using `dodgr::weight_streetnet()`, which weights edges by travel distance and speed profile but does not incorporate turn penalties. In routing, a turn penalty is an additional time or cost assigned whenever a traveller transitions from one street segment to another at an intersection — reflecting the real-world delay caused by turning, waiting to cross traffic, or navigating a complex junction. Turn penalties are particularly important in dense urban environments, where a route that takes many small turns through side streets can feel longer and more disorienting than its nominal length suggests, even if the total distance is similar to a direct route.\
+
+Because `SafeTravels` currently omits turn penalties, the constrained Dijkstra algorithm occasionally returns routes that hop through many short segments on narrow side streets in order to stay within range of shelters. While these routes are technically optimal under the current cost function, they may be impractical or confusing to follow in an emergency. Incorporating turn penalty data is a planned improvement that would penalise such routes and produce more natural, navigable outputs.\
+
+## Option 3: Shelter Hoping
+
+Rather than constraining a shortest-path search over the full street graph, this third approach reframes the routing problem entirely: instead of asking which streets keep me close to shelters, it asks which shelters should I pass through to get from A to B. The traveller hops from shelter to shelter, and the final route is assembled from the street-network paths connecting consecutive shelters in the sequence. Because every node in this graph is itself a shelter, the safety guarantee is structural rather than computed — the traveller is always heading directly towards the next shelter.\
+
+This approach has two practical advantages over Option 2. First, it sidesteps the turn-penalty problem: each inter-shelter leg is a clean shortest path in its own right, so the assembled route tends to be more direct and easier to follow. Second, the shelter graph is far smaller than the full street graph, making it computationally lighter for longer journeys.\
+
+The workflow proceeds in three steps: building the shelter network, selecting an appropriate connectivity threshold, and computing the final route through the filtered network.\
+
+### Euclidean distances between shelters
+
+`generate_shelter_network()` constructs a spatial graph whose nodes are the projected OSM shelters (plus the origin and destination) and whose edges represent Euclidean distances between shelter pairs. This gives a fully connected graph from which we can prune sparse or implausibly long connections.\
+
+Before pruning, however, we need to choose a distance threshold below which two shelters are considered connected. `pick_connectivity_threshold()` helps with this decision by computing, for a range of edge-weight quantiles, two summary statistics: the modularity of the resulting graph, and the mean shortest-path length between all node pairs. The plot below shows how both metrics respond to progressively tighter thresholds, allowing the user to identify a quantile at which the network is still well-connected but long, unrealistic edges have been removed.\
+
+```{r, message=FALSE, warning=FALSE}
+shelters_sf1 <- shelters_sf1[,colnames(shelters_sf1) %in% c("id", "geometry")]
+colnames(shelters_sf1) <- c("id", "geometry")
+shelter_net <- generate_shelter_network_euclidean(shelters_sf1, start_sf, end_sf)
+threshold <- pick_connectivity_threshold(shelter_net$edges, shelter_net$nodes)
+
+threshold$connectivity %>% 
+  tidyr::pivot_longer(cols=c(3,4)) %>%
+  ggplot(aes(x = quantile,
+             y = value,
+             color = weight)) +
+  geom_step() +
+  geom_point() +
+  scale_color_viridis_c(name = "Average edge weight") +
+  xlab("Edge weight quantile") +
+  ylab("") +
+  facet_wrap(facets = vars(name),
+             scales = "free") +
+  theme_bw() +
+  theme(legend.position = "top",
+        legend.text = element_text(angle = 45, hjust = 1))
+```
+
+A good threshold arises when the modularity of the graph decreases significantly while meaningfully reducing the average path length In the example above, a quantile of 0.09 achieves this balance.\
+
+### Refined network of shelters
+
+`filter_shelter_network()` applies the chosen quantile threshold to retain only short-range shelter connections, and additionally computes the minimal spanning tree of the filtered graph — the subset of edges that connects all shelters with minimum total distance and no redundant paths.\
+
+The two plots below compare the filtered shelter network (left) and its minimal spanning tree (right). Edge colours in the left panel reflect inter-shelter distance (darker = longer), while the spanning tree on the right shows the backbone connectivity of the shelter landscape. Together these visualisations help assess whether the threshold has produced a realistic and navigable network, or whether further tuning is needed.\
+
+```{r, message=FALSE}
+filtered_net <- filter_shelter_network(shelter_net$edges, shelter_net$nodes, quantile = 0.09)
+edge_betw <- igraph::edge_betweenness(as.igraph(filtered_net$network), 
+                                      weights = igraph::E(as.igraph(filtered_net$network)), 
+                                      directed = FALSE)
+pal <- viridis::magma(10)
+int <- cut_interval(igraph::E(as.igraph(filtered_net$network))$weight, 10)
+col <- pal[as.numeric(as.factor(int))]
+
+plot.igraph(filtered_net$network,
+            edge.color = col,
+            edge.curved = 0,
+            vertex.color = "grey",
+            vertex.size = 1,
+            vertex.label = NA,
+            layout = filtered_net$network %>% activate("nodes") %>% st_coordinates(),
+            main = "Shelters network")
+
+plot.igraph(filtered_net$minimal_spanning_tree,
+            edge.color = "grey",
+            edge.curved = 0,
+            vertex.color = "grey",
+            vertex.size = 1,
+            vertex.label = NA,
+            layout = filtered_net$minimal_spanning_tree %>% activate("nodes") %>% st_coordinates(),
+            main = "Minimal Spanning Tree")
+```
+
+### Shortest-paths between shelters
+
+With the shelter network defined, `route_coverage_hoping()` computes the actual street-network paths connecting consecutive shelters along the optimal route from origin to destination. It resolves each shelter-to-shelter leg into a real walking or cycling route using the weighted street graph built in Option 2.\
+
+```{r}
+hoping_sf <- route_coverage_hoping(edges_sf, filtered_net$network, start_sf, end_sf)
+
+pal <- colorFactor(
+  palette = c("green3", "darkred"), 
+  domain = hoping_sf$edges_sf$status)
+ 
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=hoping_sf$edges_sf, 
+               color=~pal(hoping_sf$edges_sf$status)) %>%
+  addCircleMarkers(data=shelters_sf1,
+                   radius=1,
+                   color="black")
+```
+
+Once the graph of shortest paths between shelters is built, the algorithm reuses the `best_route_paths` to find the shortest path from `start_sf` to `end_sf` through the shelter graph. The shelter-hopping route will typically be somewhat longer than the unconstrained OSRM baseline, but should be smoother and more navigable than the constrained Dijkstra output, particularly in areas where shelter coverage is sparse and Option 2 is forced to deviate significantly from the direct path.\
+
+```{r}
+best_hop <- best_route_paths(hoping_sf$edges_sf, start_sf = start_sf, end_sf = end_sf)
+
+pal <- colorFactor(
+  palette = c("green3", "darkred"), 
+  domain = best_hop$status)
+ 
+leaflet(width = "100%") %>%
+  addTiles() %>%
+  addPolylines(data=route_sf, color="blue") %>%
+  addPolylines(data=best_hop, color=~pal(best_hop$status)) %>%
+  addCircleMarkers(data=st_transform(shelters_near, 4326),
+                   radius=1,
+                   color="black")
+```
+
+
+## Shelter data
+
+The shelter locations used throughout this vignette are sourced from OpenStreetMap, which provides good coverage in Tel Aviv but may not be accurate. For higher-accuracy shelter data, users may prefer to query the Google Places API, which tends to have more reliable and up-to-date records for public safety infrastructure.
+To use Google Places data, you will need to:\
+
+- Generate a Google Places API key via the Google Cloud Console.\
+- Query the API for shelter locations within your area of interest\
+- Extract the latitude and longitude of each shelter\
+- Construct an sf point layer from these coordinates\
+
+The shelter layer can then be passed to `route_coverage_paths()` in place of `shelters_sf`, or use `revise_route_coverage_paths()` to supplement the existing OSM-derived shelters.\
+\
+
+**Since the Google Places API is a paid service beyond a free usage tier, this workflow is not demonstrated here, but the interface of SafeTravels is designed to accept any sf point layer as its shelter input, making the substitution straightforward.**
+\
+\
+
+---
+
+## Feedback and Contributions
+
+We hope you find **SafeTravels** useful! If you encounter any bugs, have questions, or want to suggest new features, please feel free to reach out:\
+
+* **Bug Reports & Feature Requests:** Please open an issue on our [GitHub Issues page](https://github.com/username/repo/issues).\
+* **Contributions:** Pull requests are always welcome. See our `CONTRIBUTING.md` for more details.\
+* **General Discussion:** For usage questions, feel free to start a discussion in the [GitHub Discussions](https://github.com/username/repo/discussions) tab.\
+\
+
+## Reproducibility
+
+This vignette was built using the following R session environment to ensure results can be reproduced:
+
+```{r session-info, echo=FALSE}
+sessionInfo()
+```
+
