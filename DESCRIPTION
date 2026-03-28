@@ -30,3 +30,5 @@ Imports:
     sf,
     tidygraph,
     tidyr
+URL: https://github.com/camillebordes/SafeTravels
+BugReports: https://github.com/camillebordes/SafeTravels/issues
